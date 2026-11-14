@@ -1,0 +1,17 @@
+[package]
+name = "rdock-config-roundtrip"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Built by ../scripts/check.sh in a scratch directory outside the repo, never in place.
+[workspace]
+
+[dependencies]
+# Same requirements as the repo's Cargo.toml. The exact versions come from Cargo.lock,
+# which scripts/check.sh compares against the repo's Cargo.lock before every run.
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+# The generator only; not part of rdock.
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
