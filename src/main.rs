@@ -739,6 +739,12 @@ impl DockApp {
         if !self.config.dock.auto_hide {
             return;
         }
+        // Never reveal on top of a fullscreen app, and discard a timer that
+        // matured while fullscreen so the dock doesn't pop up on the way out.
+        if self.fullscreen_active {
+            self.show_timer = None;
+            return;
+        }
         let show_delay = Duration::from_millis(self.config.dock.auto_show_delay_ms);
         if let Some(t) = self.show_timer {
             if t.elapsed() >= show_delay {
@@ -1224,7 +1230,15 @@ impl DockApp {
 
 impl ApplicationHandler for DockApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let monitor = event_loop.primary_monitor()
+        // Fail fast if no monitor is enumerable. Returning early instead would
+        // leave a live process with no window forever, because on Windows winit
+        // emits `Resumed` only once at event-loop init (winit 0.30.12
+        // platform_impl/windows/event_loop/runner.rs: `if init { ... Resumed }`)
+        // - there is no second chance to build the window. A panic here is
+        // recorded by the hook in `main` and exits, so the logon task can start
+        // a fresh instance.
+        let monitor = event_loop
+            .primary_monitor()
             .or_else(|| event_loop.available_monitors().next())
             .expect("No monitor found");
         
@@ -1284,6 +1298,20 @@ impl ApplicationHandler for DockApp {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
                 let hwnd = windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _);
+                // winit's skip_taskbar only drops the taskbar button; without
+                // WS_EX_TOOLWINDOW the dock still shows up in Alt-Tab (even when
+                // parked off-screen), hijacking the switch.
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+                    };
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    SetWindowLongPtrW(
+                        hwnd,
+                        GWL_EXSTYLE,
+                        (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize),
+                    );
+                }
                 self.tooltip = Tooltip::new_with_color(hwnd, &self.config.dock.background_color);
             }
         }
@@ -1321,7 +1349,6 @@ impl ApplicationHandler for DockApp {
                 self.check_hide();
                 self.check_show();
                 self.check_taskbar_visibility();
-                let _ = self.update_animations();
                 self.redraw();
             }
 
@@ -1404,11 +1431,39 @@ impl ApplicationHandler for DockApp {
             }
 
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                // Track click start for both launching (always) and dragging (if unlocked)
-                if let Some(idx) = self.hovered_item {
-                    self.drag_start_idx = Some(idx);
-                    self.drag_start_x = self.cursor_x;
-                }
+                self.drag_start_idx = None;
+
+                #[cfg(windows)]
+                let (click_x, click_y) = {
+                    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+                    let Some(window) = &self.window else { return };
+                    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+                        Ok(RawWindowHandle::Win32(h)) => {
+                            windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _)
+                        }
+                        _ => return,
+                    };
+                    let mut point = windows::Win32::Foundation::POINT::default();
+                    unsafe {
+                        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).is_err()
+                            || !windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point).as_bool()
+                        {
+                            return;
+                        }
+                    }
+                    (point.x as f32, point.y as f32)
+                };
+                #[cfg(not(windows))]
+                let (click_x, click_y) = (self.cursor_x, self.cursor_y);
+
+                self.cursor_x = click_x;
+                self.cursor_y = click_y;
+                self.drag_start_x = self.cursor_x;
+                // Track click start for both launching (always) and dragging (if unlocked).
+                self.drag_start_idx = self.renderer.as_ref().and_then(|renderer| {
+                    renderer.hit_test(click_x as i32, click_y as i32, &self.config.items, &self.icon_scales)
+                });
             }
             
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
@@ -1476,6 +1531,33 @@ impl ApplicationHandler for DockApp {
         
         // Check for fullscreen apps
         self.check_fullscreen();
+
+        // Consume the hide/show timers here, not only from `RedrawRequested`.
+        // While hidden, the dock is parked fully off-screen
+        // (`dock_y_hidden = screen_height + 20`), so Windows may deliver no
+        // paint at all; a matured `show_timer` would then never be acted upon
+        // and the dock would never reveal. That is the reproduced "first
+        // approach does nothing" failure. `about_to_wait` runs on the wake
+        // timer regardless of paint, and `is_animating()` below then sees the
+        // new target and requests the redraw that drives the slide.
+        self.check_hide();
+        self.check_show();
+
+        // Step the animation here as well. `update_animations()` previously ran
+        // only from `RedrawRequested`, so with the dock parked off-screen and no
+        // paint arriving, `dock_y_current` never advanced even though
+        // `show_dock()` had already set `dock_y_target = dock_y_visible`. The
+        // show-trigger then refuses to start a fresh timer (it requires
+        // `dock_y_target != dock_y_visible`), latching the dock hidden
+        // permanently - the reveal failure reproduced at 7/10. Driving position
+        // from the wake timer breaks that latch; `redraw()` stays paint-driven,
+        // and stepping was removed from `RedrawRequested` so a frame is never
+        // advanced twice.
+        if self.update_animations() {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
         
         // Re-assert topmost z-order so dock stays above other topmost windows (e.g. Warp)
         #[cfg(windows)]
@@ -1643,6 +1725,22 @@ fn get_config_dir() -> std::path::PathBuf {
 
 fn main() -> Result<()> {
     env_logger::init();
+
+    // `windows_subsystem = "windows"` means there is no stderr to inherit, so
+    // a panic would otherwise disappear without a trace: no console output, no
+    // Windows Event Log entry. Mirror panics to a file next to the config.
+    std::panic::set_hook(Box::new(|info| {
+        let dir = get_config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("panic.log"))
+        {
+            use std::io::Write;
+            let _ = writeln!(f, "[{:?}] {}", std::time::SystemTime::now(), info);
+        }
+    }));
 
     // Config lives in ~/.config/rdock/config.toml
     let config_dir = get_config_dir();

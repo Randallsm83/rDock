@@ -1,5 +1,43 @@
 # rDock Stability Fixes
 
+## Click selection fix (2026-10-10)
+
+Left press now queries the current cursor position, converts it to dock-local
+coordinates, and hit-tests the rendered icons instead of trusting cached hover
+state. Blank presses and failed cursor queries clear any stale click selection.
+The release/drag behavior is unchanged, including separator non-launch and
+unlocked reordering. Release build passed; source-extracted regression checks
+failed on the old handler and passed on the new handler. These checks do not
+prove physical mouse delivery or Windows-wide missed-click resolution.
+
+> **Status note (2026-07-28).** Parts of this document describe a design that has
+> since been replaced. Read this section before acting on anything below.
+>
+> - **Hidden dock is parked fully off-screen**, not left with a 5 px sliver.
+>   `dock_y_hidden = screen_height + 20`, and reveal is driven by *cursor
+>   polling* (`check_mouse_position`) rather than by window enter/leave events.
+>   The "increase hidden visibility to 5 px" item under Issue 1 no longer
+>   reflects the code.
+> - **`set_visible(true)` calls were removed deliberately**, not lost. `cf10409`
+>   dropped the per-frame call from the animation loop as spurious, and
+>   `7899899` dropped it from `show_dock()` to eliminate DWM recomposition flash
+>   on the transparent window. Do not "restore" them: re-adding the unguarded
+>   call makes the dock advance ~1 px per reveal instead of sliding.
+> - **Timers and animation are stepped from `about_to_wait`.** Because a hidden
+>   dock sits entirely outside the desktop, Windows may deliver it no paint at
+>   all. While `check_show()` and `update_animations()` ran only from
+>   `RedrawRequested`, a matured `show_timer` could set
+>   `dock_y_target = dock_y_visible` while `dock_y_current` stayed hidden; the
+>   show trigger then refused to start a new timer (it requires
+>   `dock_y_target != dock_y_visible`), latching the dock hidden until something
+>   forced a repaint. Measured 3/10 reveals before, 12/12 after moving both the
+>   timer consumption and the animation step into `about_to_wait`.
+>   `redraw()` remains paint-driven, and stepping was removed from
+>   `RedrawRequested` so no frame advances twice.
+> - Panics are mirrored to `~/.config/rdock/panic.log`, since
+>   `windows_subsystem = "windows"` leaves the process with no stderr and a Rust
+>   panic raises no Windows Event Log entry.
+
 ## Issues Fixed
 
 ### 1. Dock Disappearing Randomly
